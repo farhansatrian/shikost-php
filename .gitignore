@@ -1,0 +1,21 @@
+# Environment secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Runtime SQLite database & WAL/SHM journal files
+data/*.db
+data/*.db-*
+data/*.sqlite*
+
+# User uploads (keep folder tracked)
+data/uploads/*
+!data/uploads/.gitkeep
+
+# Local deploy archives (never commit production bundles)
+deploy-bundles/
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log

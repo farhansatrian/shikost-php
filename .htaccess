@@ -1,0 +1,43 @@
+# =============================================================================
+# SHIKOST (雫) — Apache Shared Hosting Front Controller & Security Rules
+# =============================================================================
+
+Options -Indexes
+
+<IfModule mod_headers.c>
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  Header always set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+</IfModule>
+
+# Blokir akses web langsung ke file privat, .env, .git, dan database SQLite
+<FilesMatch "(^\.env|^\.git|\.db$|\.db-wal$|\.db-shm$|\.sqlite$|composer\.|phpunit\.)">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # Blokir browsing langsung ke folder /src, /data, /tests, /deploy-bundles
+  RewriteRule ^(src|data|tests|deploy-bundles)(/|$) - [F,L,NC]
+
+  # Teruskan header Authorization di Apache CGI/FastCGI
+  RewriteCond %{HTTP:Authorization} .
+  RewriteRule ^ - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+  # Layani aset statis CSS/JS/assets dari /public (path relatif — aman di semua subdomain cPanel)
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteRule ^(css|js|assets)/(.*)$ public/$1/$2 [L]
+
+  # Arahkan seluruh request lain ke front-controller index.php
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule ^ index.php [QSA,L]
+</IfModule>
