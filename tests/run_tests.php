@@ -284,12 +284,12 @@ try {
     // -------------------------------------------------------------------------
     $galonCat = null;
     foreach ($snapNovClear['categories'] as $c) {
-        if ($c['slug'] === 'galon') {
+        if ($c['slug'] === 'gallon') {
             $galonCat = $c;
             break;
         }
     }
-    assert_true($galonCat !== null, 'Default Galon category exists');
+    assert_true($galonCat !== null, 'Default Gallon category exists');
 
     // Direct cash expense Rp40.000
     $expDirect = record_expense($kostA['id'], $userNabeel, [
@@ -439,7 +439,147 @@ try {
         is_same_origin_allowed('GET', 'https://other.site', '', 'shikost.sitezet.com', 'https://shikost.sitezet.com'),
         'Safe GET allowed'
     );
-    echo "✓ [8/8] Same-Origin CSRF guard enforcement passed.\n";
+    echo "✓ [8/9] Same-Origin CSRF guard enforcement passed.\n";
+
+    // -------------------------------------------------------------------------
+    // TEST 9: v2 Multi-Pockets, Pocket Transfers, Subset Split Bill, Treasurer Mode, Cycle Day & Category CRUD
+    // -------------------------------------------------------------------------
+    $balBeforePockets = get_actual_cash_balance(db(), $kostA['id']);
+    $pocketsInit = get_kost_pockets_with_balances(db(), $kostA['id']);
+    assert_eq(count($pocketsInit), 1, 'Kost starts with 1 default pocket');
+    assert_eq($pocketsInit[0]['balance'], $balBeforePockets, 'Default pocket balance equals actual cash balance');
+
+    // Add Reserve pocket with Rp100.000 opening balance
+    $resPkt = create_kost_pocket($kostA['id'], $userFarhan, [
+        'name' => 'Emergency Reserve',
+        'role' => 'RESERVE',
+        'openingBalance' => 100000,
+    ]);
+    assert_eq(count($resPkt['pockets']), 2, 'Reserve pocket added');
+    assert_eq(get_actual_cash_balance(db(), $kostA['id']), $balBeforePockets + 100000, 'Total cash increased by reserve opening');
+
+    // Transfer Rp50.000 from default pocket to reserve pocket -> total cash & operating expense MUST NOT change!
+    $defPktId = $pocketsInit[0]['id'];
+    $resPktId = $resPkt['pocketId'];
+    $trf = record_pocket_transfer($kostA['id'], $userFarhan, [
+        'fromPocketId' => $defPktId,
+        'toPocketId' => $resPktId,
+        'amount' => 50000,
+        'occurredDate' => '2026-11-20',
+        'note' => 'Monthly reserve allocation',
+    ]);
+    assert_eq(get_actual_cash_balance(db(), $kostA['id']), $balBeforePockets + 100000, 'Pocket transfer leaves total balance invariant');
+    $sumPockets = array_sum(array_column($trf['pockets'], 'balance'));
+    assert_eq($sumPockets, get_actual_cash_balance(db(), $kostA['id']), 'SUM(pockets) === actualCashBalance');
+
+    // Subset Split Bill (SPLIT_TOTAL Rp95.001 split across Farhan & Nabeel -> 47.501 + 47.500 = 95.001)
+    $splitRes = create_period_additional_charges($kostA['id'], $userFarhan, [
+        'title' => 'AC Filter Service',
+        'period' => $periodNext,
+        'splitMode' => 'SPLIT_TOTAL',
+        'totalAmount' => 95001,
+        'memberIds' => [$kostARes['memberId'], $nabeelMemberIdA],
+    ]);
+    assert_eq($splitRes['createdCount'], 2, 'Split bill created for 2 chosen residents');
+    assert_eq($splitRes['totalBilled'], 95001, 'Split bill preserves exact total with remainder');
+
+    // Treasurer-Managed Access Mode check
+    update_kost_settings($kostA['id'], $userFarhan, ['accessMode' => 'TREASURER_MANAGED', 'paymentInfo' => 'DANA 08xx Farhan']);
+    $pendingExp = record_expense($kostA['id'], $userNabeel, [
+        'categoryId' => $galonCat['id'],
+        'title' => 'Member Pending Expense',
+        'amount' => 25000,
+        'fundingSource' => 'DIRECT_CASH',
+        'expenseDate' => '2026-11-21',
+    ]);
+    assert_eq($pendingExp['status'], 'PENDING', 'Regular MEMBER expense enters PENDING under TREASURER_MANAGED');
+    assert_throws_code(
+        fn() => confirm_pending_expense($kostA['id'], $userNabeel, $pendingExp['expenseId']),
+        'FORBIDDEN_ROLE',
+        'Regular MEMBER cannot self-confirm under TREASURER_MANAGED'
+    );
+    $confirmedExp = confirm_pending_expense($kostA['id'], $userFarhan, $pendingExp['expenseId']);
+    assert_eq($confirmedExp['status'], 'CONFIRMED', 'HOST confirms pending expense');
+
+    // Dynamic Category rename, recolor & safe delete
+    $tempCat = create_expense_category($kostA['id'], $userFarhan, 'Temp Cat', '#1f8f6b');
+    $renamedCat = update_expense_category($kostA['id'], $userFarhan, $tempCat['id'], ['name' => 'Renamed Cat', 'color' => '#d749d5']);
+    assert_eq($renamedCat['name'], 'Renamed Cat', 'Category renamed cleanly');
+    assert_eq($renamedCat['color'], '#d749d5', 'Category color updated');
+    $delUnused = delete_expense_category($kostA['id'], $userFarhan, $tempCat['id']);
+    assert_eq($delUnused['deleted'], true, 'Unused category hard-deleted');
+    $delUsed = delete_expense_category($kostA['id'], $userFarhan, $galonCat['id']);
+    assert_eq($delUsed['softDisabled'], true, 'Used category soft-disabled to preserve history');
+
+    // Cycle Start Day = 25 & 6-month series
+    $b25 = period_date_bounds('2026-11', 25);
+    assert_eq($b25['start'], '2026-11-25', 'Cycle day 25 start bound');
+    assert_eq($b25['end'], '2026-12-25', 'Cycle day 25 exclusive end bound');
+    $series = get_kost_cashflow_series($kostA['id'], $periodNow, 6);
+    assert_eq(count($series), 6, '6-month analytics cashflow series returned');
+    echo "✓ [9/10] Multi-pockets, transfers, split bill, treasurer mode, cycle day, category CRUD & trend series passed.\n";
+
+    // -------------------------------------------------------------------------
+    // TEST 10: Per-Resident Custom Monthly Dues (Tiered Dues: No PC / Light PC / Frequent PC)
+    // -------------------------------------------------------------------------
+    // Add Alzha to Kost A so we have 3 active residents (Farhan, Nabeel, Alzha)
+    $joinAlzha = join_kost_by_code($userAlzha, $kostA['inviteCode']);
+    assert_eq($joinAlzha['status'], 'JOINED', 'Alzha joins Kost A for tiered dues test');
+    $alzhaMemberIdA = $joinAlzha['memberId'];
+
+    // Regular MEMBER cannot edit custom dues
+    assert_throws_code(
+        fn() => update_member_custom_dues($kostA['id'], $userAlzha, $alzhaMemberIdA, ['customDuesAmount' => 50000]),
+        'FORBIDDEN_ROLE',
+        'Regular MEMBER cannot modify custom dues'
+    );
+
+    // Host sets fair tiered dues: Alzha 170k (No PC), Nabeel 190k (Light PC), Farhan 200k (Frequent PC) = Rp560.000
+    // Test 10A: Updating Farhan for already-PAID period 2026-11 MUST NOT mutate paid 2026-11 charge!
+    $updFarhan = update_member_custom_dues($kostA['id'], $userFarhan, $kostARes['memberId'], [
+        'customDuesAmount' => 200000,
+        'duesTierLabel' => 'Frequent PC',
+        'updateCurrentPeriodUnpaid' => true,
+        'period' => $periodNow,
+    ]);
+    assert_eq($updFarhan['updatedCurrentUnpaidCharge'], false, 'Already-PAID 2026-11 charge is NOT mutated');
+
+    // Test 10B: Updating UNPAID charge for 2026-12 updates it immediately
+    $updNabeel = update_member_custom_dues($kostA['id'], $userFarhan, $nabeelMemberIdA, [
+        'customDuesAmount' => 190000,
+        'duesTierLabel' => 'Light PC',
+        'updateCurrentPeriodUnpaid' => true,
+        'period' => $periodNext,
+    ]);
+    assert_eq($updNabeel['updatedCurrentUnpaidCharge'], true, 'Unpaid 2026-12 charge updated cleanly to Rp190.000');
+
+    update_member_custom_dues($kostA['id'], $userFarhan, $alzhaMemberIdA, [
+        'customDuesAmount' => 170000,
+        'duesTierLabel' => 'No PC',
+        'updateCurrentPeriodUnpaid' => true,
+        'period' => $periodNext,
+    ]);
+
+    // Test 10C: Generating 2027-01 regular charges uses each resident's custom tier -> exact total Rp560.000!
+    $periodJan = '2027-01';
+    $genJan = generate_period_regular_charges($kostA['id'], $userFarhan, $periodJan);
+    assert_eq($genJan['createdCount'], 3, 'Issued 3 tiered charges for 2027-01');
+    assert_eq($genJan['totalBilled'], 560000, 'Tiered total = 200k + 190k + 170k = Rp560.000');
+
+    $snapJan = get_kost_workspace_snapshot($kostA['id'], $userFarhan, $periodJan);
+    assert_eq($snapJan['summary']['configuredMonthlyTarget'], 560000, 'Workspace configuredMonthlyTarget = Rp560.000');
+    assert_eq($snapJan['summary']['hasCustomMemberDues'], true, 'hasCustomMemberDues flag active');
+
+    // Test 10D: Resetting Alzha to Kost default (null) reverts 2027-01 unpaid charge cleanly to Kost default (200k)
+    $resetAlzha = update_member_custom_dues($kostA['id'], $userFarhan, $alzhaMemberIdA, [
+        'customDuesAmount' => null,
+        'duesTierLabel' => '',
+        'updateCurrentPeriodUnpaid' => true,
+        'period' => $periodJan,
+    ]);
+    assert_eq($resetAlzha['member']['customDuesAmount'], null, 'Custom dues cleared back to default');
+    assert_eq($resetAlzha['updatedCurrentUnpaidCharge'], true, 'Unpaid 2027-01 charge reverted to Kost default');
+    echo "✓ [10/10] Per-resident tiered monthly dues, paid-history protection & default reset passed.\n";
 
     echo "\n=== ALL {$passed} ASSERTIONS PASSED 100%! ===\n";
 } finally {

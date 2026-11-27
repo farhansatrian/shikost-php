@@ -416,7 +416,19 @@
         this.rafId = window.requestAnimationFrame(() => this.loop());
       }
     }
+
+    destroy() {
+      if (this.rafId) {
+        window.cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      if (this.ro) {
+        this.ro.disconnect();
+        this.ro = null;
+      }
+    }
   }
 
   window.ShikostLiquidVesselClass = KostLiquidVessel;
+  window.KostLiquidVessel = KostLiquidVessel;
 })();

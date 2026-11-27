@@ -343,5 +343,56 @@ CREATE INDEX IF NOT EXISTS "idx_expenses_kost_date" ON "expenses"("kost_id", "ex
 CREATE INDEX IF NOT EXISTS "idx_reimb_kost_status" ON "reimbursements"("kost_id", "status");
 CREATE INDEX IF NOT EXISTS "idx_cm_kost_date" ON "cash_movements"("kost_id", "status", "occurred_date", "occurred_at");
 CREATE INDEX IF NOT EXISTS "idx_audit_kost_created" ON "audit_logs"("kost_id", "created_at");
+
+CREATE TABLE IF NOT EXISTS "kost_pockets" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "kost_id" TEXT NOT NULL,
+    "name" TEXT NOT NULL,
+    "role" TEXT NOT NULL DEFAULT 'DAILY' CHECK ("role" IN ('DAILY', 'RESERVE')),
+    "is_default" INTEGER NOT NULL DEFAULT 0,
+    "sort_order" INTEGER NOT NULL DEFAULT 0,
+    "created_at" TEXT NOT NULL,
+    "updated_at" TEXT NOT NULL,
+    FOREIGN KEY ("kost_id") REFERENCES "kosts" ("id") ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS "pocket_transfers" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "kost_id" TEXT NOT NULL,
+    "from_pocket_id" TEXT NOT NULL,
+    "to_pocket_id" TEXT NOT NULL,
+    "amount" INTEGER NOT NULL CHECK ("amount" > 0),
+    "occurred_date" TEXT NOT NULL,
+    "note" TEXT,
+    "actor_member_id" TEXT,
+    "created_at" TEXT NOT NULL,
+    FOREIGN KEY ("kost_id") REFERENCES "kosts" ("id") ON DELETE CASCADE,
+    FOREIGN KEY ("from_pocket_id") REFERENCES "kost_pockets" ("id") ON DELETE RESTRICT,
+    FOREIGN KEY ("to_pocket_id") REFERENCES "kost_pockets" ("id") ON DELETE RESTRICT,
+    FOREIGN KEY ("actor_member_id") REFERENCES "kost_members" ("id") ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS "idx_pockets_kost" ON "kost_pockets"("kost_id", "sort_order");
+CREATE INDEX IF NOT EXISTS "idx_transfers_kost_date" ON "pocket_transfers"("kost_id", "occurred_date");
 SQL);
+
+    // Safe additive column migrations for existing v1 SQLite databases
+    shikost_ensure_column($pdo, 'kosts', 'cycle_start_day', 'INTEGER NOT NULL DEFAULT 1');
+    shikost_ensure_column($pdo, 'kosts', 'access_mode', "TEXT NOT NULL DEFAULT 'EQUAL_ACCESS'");
+    shikost_ensure_column($pdo, 'kosts', 'payment_info', "TEXT NOT NULL DEFAULT ''");
+    shikost_ensure_column($pdo, 'kost_members', 'custom_dues_amount', 'INTEGER');
+    shikost_ensure_column($pdo, 'kost_members', 'dues_tier_label', "TEXT NOT NULL DEFAULT ''");
+    shikost_ensure_column($pdo, 'expense_categories', 'color', "TEXT NOT NULL DEFAULT '#745bc7'");
+    shikost_ensure_column($pdo, 'cash_movements', 'pocket_id', 'TEXT');
+}
+
+function shikost_ensure_column(PDO $pdo, string $table, string $column, string $definition): void
+{
+    $cols = $pdo->query('PRAGMA table_info("' . $table . '")')->fetchAll();
+    foreach ($cols as $c) {
+        if (($c['name'] ?? '') === $column) {
+            return;
+        }
+    }
+    $pdo->exec('ALTER TABLE "' . $table . '" ADD COLUMN "' . $column . '" ' . $definition);
 }

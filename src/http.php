@@ -65,27 +65,65 @@ function shift_period(string $period, int $monthDelta): string
     return sprintf('%04d-%02d', $newY, $newM);
 }
 
-function period_date_bounds(string $period): array
+function clamp_cycle_start_day(int $day): int
 {
-    if (!is_valid_period($period)) {
-        throw new InvalidArgumentException('Format periode harus YYYY-MM.');
-    }
-    $start = $period . '-01';
-    $end = shift_period($period, 1) . '-01';
-    return ['period' => $period, 'start' => $start, 'end' => $end];
+    return max(1, min(28, $day));
 }
 
-function format_period_label(string $period, string $locale = 'id'): string
+function period_date_bounds(string $period, int $cycleStartDay = 1): array
+{
+    if (!is_valid_period($period)) {
+        throw new InvalidArgumentException('Period format must be YYYY-MM.');
+    }
+    $day = clamp_cycle_start_day($cycleStartDay);
+    $dd = sprintf('%02d', $day);
+    $start = $period . '-' . $dd;
+    $end = shift_period($period, 1) . '-' . $dd;
+    return ['period' => $period, 'start' => $start, 'end' => $end, 'cycleStartDay' => $day];
+}
+
+function jakarta_current_cycle(int $cycleStartDay = 1): string
+{
+    $day = clamp_cycle_start_day($cycleStartDay);
+    $today = jakarta_today();
+    $monthKey = substr($today, 0, 7);
+    if ($day === 1) {
+        return $monthKey;
+    }
+    $todayDay = (int) substr($today, 8, 2);
+    return $todayDay >= $day ? $monthKey : shift_period($monthKey, -1);
+}
+
+function format_period_label(string $period, string $locale = 'en', int $cycleStartDay = 1): string
 {
     if (!is_valid_period($period)) {
         return $period;
     }
-    [$year, $month] = explode('-', $period);
-    $m = (int) $month;
+    $day = clamp_cycle_start_day($cycleStartDay);
     $monthsId = [1 => 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
     $monthsEn = [1 => 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    $label = $locale === 'en' ? ($monthsEn[$m] ?? $month) : ($monthsId[$m] ?? $month);
-    return $label . ' ' . $year;
+    $shortId = [1 => 'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+    $shortEn = [1 => 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+    if ($day === 1) {
+        [$year, $month] = explode('-', $period);
+        $m = (int) $month;
+        $label = $locale === 'id' ? ($monthsId[$m] ?? $month) : ($monthsEn[$m] ?? $month);
+        return $label . ' ' . $year;
+    }
+
+    $nextPeriod = shift_period($period, 1);
+    [$sY, $sM] = array_map('intval', explode('-', $period));
+    [$eY, $eM] = array_map('intval', explode('-', $nextPeriod));
+    $sMon = $locale === 'id' ? ($shortId[$sM] ?? (string) $sM) : ($shortEn[$sM] ?? (string) $sM);
+    $eMon = $locale === 'id' ? ($shortId[$eM] ?? (string) $eM) : ($shortEn[$eM] ?? (string) $eM);
+    $endDay = $day - 1;
+    if ($sY === $eY) {
+        return "{$day} {$sMon} – {$endDay} {$eMon} {$eY}";
+    }
+    $sYr = substr((string) $sY, -2);
+    $eYr = substr((string) $eY, -2);
+    return "{$day} {$sMon} {$sYr} – {$endDay} {$eMon} {$eYr}";
 }
 
 function format_rupiah(int $amount): string

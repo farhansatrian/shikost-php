@@ -101,6 +101,17 @@ function handle_kost_member_role_patch(string $kostId, string $memberId): never
     }
 }
 
+function handle_kost_member_dues_patch(string $kostId, string $memberId): never
+{
+    $user = require_auth_user();
+    try {
+        $res = update_member_custom_dues($kostId, $user, $memberId, read_json_body());
+        json_response($res);
+    } catch (Throwable $e) {
+        handle_api_error($e);
+    }
+}
+
 function handle_kost_member_deactivate_post(string $kostId, string $memberId): never
 {
     $user = require_auth_user();
@@ -131,6 +142,46 @@ function handle_kost_request_decide_post(string $kostId, string $requestId): nev
     try {
         $res = decide_join_request($kostId, $user, $requestId, (string) ($body['decision'] ?? ''));
         json_response($res);
+    } catch (Throwable $e) {
+        handle_api_error($e);
+    }
+}
+
+function handle_kost_pockets_post(string $kostId): never
+{
+    $user = require_auth_user();
+    try {
+        json_response(create_kost_pocket($kostId, $user, read_json_body()), 201);
+    } catch (Throwable $e) {
+        handle_api_error($e);
+    }
+}
+
+function handle_kost_pocket_patch(string $kostId, string $pocketId): never
+{
+    $user = require_auth_user();
+    try {
+        json_response(update_kost_pocket($kostId, $user, $pocketId, read_json_body()));
+    } catch (Throwable $e) {
+        handle_api_error($e);
+    }
+}
+
+function handle_kost_pocket_delete(string $kostId, string $pocketId): never
+{
+    $user = require_auth_user();
+    try {
+        json_response(delete_kost_pocket($kostId, $user, $pocketId));
+    } catch (Throwable $e) {
+        handle_api_error($e);
+    }
+}
+
+function handle_kost_transfer_post(string $kostId): never
+{
+    $user = require_auth_user();
+    try {
+        json_response(record_pocket_transfer($kostId, $user, read_json_body()), 201);
     } catch (Throwable $e) {
         handle_api_error($e);
     }

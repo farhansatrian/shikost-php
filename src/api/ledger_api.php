@@ -92,7 +92,9 @@ function handle_categories_post(string $kostId): never
     $user = require_auth_user();
     $body = read_json_body();
     try {
-        json_response(['category' => create_expense_category($kostId, $user, (string) ($body['name'] ?? ''))], 201);
+        json_response([
+            'category' => create_expense_category($kostId, $user, (string) ($body['name'] ?? ''), (string) ($body['color'] ?? '#745bc7')),
+        ], 201);
     } catch (Throwable $e) {
         handle_api_error($e);
     }
@@ -103,7 +105,30 @@ function handle_category_patch(string $kostId, string $categoryId): never
     $user = require_auth_user();
     $body = read_json_body();
     try {
-        json_response(['category' => toggle_expense_category($kostId, $user, $categoryId, (bool) ($body['isActive'] ?? true))]);
+        json_response(['category' => update_expense_category($kostId, $user, $categoryId, $body)]);
+    } catch (Throwable $e) {
+        handle_api_error($e);
+    }
+}
+
+function handle_category_delete(string $kostId, string $categoryId): never
+{
+    $user = require_auth_user();
+    try {
+        json_response(delete_expense_category($kostId, $user, $categoryId));
+    } catch (Throwable $e) {
+        handle_api_error($e);
+    }
+}
+
+function handle_series_get(string $kostId): never
+{
+    $user = require_auth_user();
+    $period = trim((string) ($_GET['period'] ?? jakarta_current_period()));
+    $months = max(1, min(12, (int) ($_GET['months'] ?? 6)));
+    try {
+        require_kost_member($kostId, $user);
+        json_response(['series' => get_kost_cashflow_series($kostId, $period, $months)]);
     } catch (Throwable $e) {
         handle_api_error($e);
     }

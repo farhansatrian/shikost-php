@@ -48,8 +48,7 @@ function generate_period_regular_charges(string $kostId, array $user, string $pe
     return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $period): array {
         $policy = get_effective_policy_for_period($pdo, $kostId, $period);
         $kost = get_kost_by_id($kostId);
-        $amount = $policy ? (int) $policy['amount_per_member'] : (int) ($kost['monthlyDuesDefault'] ?? 150000);
-        $policyId = $policy ? (string) $policy['id'] : null;
+        $defaultAmount = $policy ? (int) $policy['amount_per_member'] : (int) ($kost['monthlyDuesDefault'] ?? 150000);
 
         $membersStmt = $pdo->prepare(
             'SELECT "id", "display_name" FROM "kost_members" WHERE "kost_id" = ? AND "left_at" IS NULL ORDER BY "joined_at" ASC'
@@ -74,6 +73,14 @@ function generate_period_regular_charges(string $kostId, array $user, string $pe
                 continue;
             }
 
+            $resolved = resolve_member_regular_dues_amount($pdo, $kostId, (string) $m['id'], $period);
+            $memberAmt = $resolved['amount'];
+            $memberPolicyId = $resolved['policyId'];
+            $title = 'Monthly Dues ' . format_period_label($period, 'en');
+            if ($resolved['tierLabel'] !== '') {
+                $title .= ' (' . $resolved['tierLabel'] . ')';
+            }
+
             $pdo->prepare(
                 'INSERT INTO "contribution_charges" (
                     "id", "kost_id", "member_id", "policy_id", "period", "kind", "sequence",
@@ -83,16 +90,16 @@ function generate_period_regular_charges(string $kostId, array $user, string $pe
                 make_id('chg_'),
                 $kostId,
                 $m['id'],
-                $policyId,
+                $memberPolicyId,
                 $period,
-                'Iuran Rutin ' . format_period_label($period, 'id'),
-                $amount,
+                $title,
+                $memberAmt,
                 'REGULAR:' . $kostId . ':' . $period . ':' . $m['id'],
                 $now,
                 $now,
             ]);
             $createdCount++;
-            $totalBilled += $amount;
+            $totalBilled += $memberAmt;
         }
 
         if ($createdCount > 0) {
@@ -103,51 +110,105 @@ function generate_period_regular_charges(string $kostId, array $user, string $pe
                 'GENERATE_REGULAR_CHARGES',
                 'ContributionCharge',
                 $period,
-                "{$actor['displayName']} menerbitkan {$createdCount} tagihan rutin periode {$period} (" . format_rupiah($amount) . "/orang)."
+                "{$actor['displayName']} issued {$createdCount} monthly dues charges for {$period} (total " . format_rupiah($totalBilled) . ")."
             );
         }
 
         return [
             'period' => $period,
             'createdCount' => $createdCount,
-            'amountPerMember' => $amount,
+            'amountPerMember' => $defaultAmount,
             'totalBilled' => $totalBilled,
         ];
     });
 }
 
+function resolve_pocket_id_for_tx(PDO $pdo, string $kostId, ?string $requestedPocketId): string
+{
+    $req = trim((string) ($requestedPocketId ?? ''));
+    if ($req !== '') {
+        $chk = $pdo->prepare('SELECT "id" FROM "kost_pockets" WHERE "id" = ? AND "kost_id" = ? LIMIT 1');
+        $chk->execute([$req, $kostId]);
+        $found = $chk->fetchColumn();
+        if ($found) {
+            return (string) $found;
+        }
+    }
+    return ensure_default_kost_pocket($pdo, $kostId);
+}
+
 /**
- * Creates ADDITIONAL charges (e.g. patungan beli galon baru / iuran kebersihan ekstra) for all active members.
+ * Creates ADDITIONAL charges (incidental split bill / patungan) for all or chosen active members.
+ * Supports splitMode = PER_MEMBER (default) or SPLIT_TOTAL (divides totalAmount cleanly).
  */
 function create_period_additional_charges(string $kostId, array $user, array $input): array
 {
-    $actor = require_kost_manager($kostId, $user);
-    $period = trim((string) ($input['period'] ?? jakarta_current_period()));
+    $actor = require_kost_member($kostId, $user);
+    $kost = get_kost_by_id($kostId);
+    if (($kost['accessMode'] ?? 'EQUAL_ACCESS') === 'TREASURER_MANAGED' && !in_array($actor['role'], ['HOST', 'CO_HOST'], true)) {
+        throw new ApiError('FORBIDDEN_ROLE', 'Only HOST or CO_HOST can create split bills in Treasurer-Managed mode.', 403);
+    }
+
+    $cycleStartDay = (int) ($kost['cycleStartDay'] ?? 1);
+    $period = trim((string) ($input['period'] ?? jakarta_current_cycle($cycleStartDay)));
     $title = trim((string) ($input['title'] ?? ''));
+    $splitMode = strtoupper(trim((string) ($input['splitMode'] ?? 'PER_MEMBER')));
     $amountPerMember = (int) ($input['amountPerMember'] ?? 0);
+    $totalAmount = (int) ($input['totalAmount'] ?? 0);
+    $requestedMemberIds = is_array($input['memberIds'] ?? null) ? array_values(array_unique(array_filter(array_map('strval', $input['memberIds'])))) : [];
     $batchKey = trim((string) ($input['idempotencyKey'] ?? make_id('add_')));
 
     if (!is_valid_period($period)) {
-        throw new ApiError('INVALID_PERIOD', 'Format periode harus YYYY-MM.', 400);
+        throw new ApiError('INVALID_PERIOD', 'Period format must be YYYY-MM.', 400);
     }
     if (mb_strlen($title) < 2 || mb_strlen($title) > 100) {
-        throw new ApiError('INVALID_TITLE', 'Judul tagihan tambahan harus 2-100 karakter.', 400);
+        throw new ApiError('INVALID_TITLE', 'Title must be 2–100 characters.', 400);
     }
-    if ($amountPerMember < 1000 || $amountPerMember > 100000000) {
-        throw new ApiError('INVALID_AMOUNT', 'Nominal tagihan tambahan minimal Rp1.000.', 400);
+    if (!in_array($splitMode, ['PER_MEMBER', 'SPLIT_TOTAL'], true)) {
+        $splitMode = 'PER_MEMBER';
+    }
+    if ($splitMode === 'PER_MEMBER' && ($amountPerMember < 1000 || $amountPerMember > 100000000)) {
+        throw new ApiError('INVALID_AMOUNT', 'Amount per member must be at least Rp1.000.', 400);
+    }
+    if ($splitMode === 'SPLIT_TOTAL' && ($totalAmount < 1000 || $totalAmount > 500000000)) {
+        throw new ApiError('INVALID_AMOUNT', 'Total split amount must be at least Rp1.000.', 400);
     }
 
-    return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $period, $title, $amountPerMember, $batchKey): array {
+    return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $period, $title, $splitMode, $amountPerMember, $totalAmount, $requestedMemberIds, $batchKey): array {
         $membersStmt = $pdo->prepare(
             'SELECT "id" FROM "kost_members" WHERE "kost_id" = ? AND "left_at" IS NULL ORDER BY "joined_at" ASC'
         );
         $membersStmt->execute([$kostId]);
-        $members = $membersStmt->fetchAll();
+        $allActive = $membersStmt->fetchAll();
+
+        $members = [];
+        if (!empty($requestedMemberIds)) {
+            $wanted = array_flip($requestedMemberIds);
+            foreach ($allActive as $m) {
+                if (isset($wanted[(string) $m['id']])) {
+                    $members[] = $m;
+                }
+            }
+        } else {
+            $members = $allActive;
+        }
+
+        if (empty($members)) {
+            throw new ApiError('NO_MEMBERS_SELECTED', 'Select at least one active resident for this split bill.', 400);
+        }
+
+        $count = count($members);
+        $baseShare = $splitMode === 'SPLIT_TOTAL' ? intdiv($totalAmount, $count) : $amountPerMember;
+        $remainder = $splitMode === 'SPLIT_TOTAL' ? ($totalAmount - ($baseShare * $count)) : 0;
+        if ($baseShare <= 0) {
+            throw new ApiError('INVALID_AMOUNT', 'Split amount per resident must be positive.', 400);
+        }
 
         $now = now_iso();
         $createdCount = 0;
 
-        foreach ($members as $m) {
+        foreach ($members as $idx => $m) {
+            $shareAmt = $baseShare + ($idx === 0 ? $remainder : 0);
             $itemKey = 'ADDITIONAL:' . $kostId . ':' . $batchKey . ':' . $m['id'];
             $chk = $pdo->prepare('SELECT 1 FROM "contribution_charges" WHERE "idempotency_key" = ? LIMIT 1');
             $chk->execute([$itemKey]);
@@ -174,7 +235,7 @@ function create_period_additional_charges(string $kostId, array $user, array $in
                 $period,
                 $nextSeq,
                 $title,
-                $amountPerMember,
+                $shareAmt,
                 $itemKey,
                 $now,
                 $now,
@@ -190,7 +251,7 @@ function create_period_additional_charges(string $kostId, array $user, array $in
                 'CREATE_ADDITIONAL_CHARGES',
                 'ContributionCharge',
                 $period,
-                "{$actor['displayName']} membuat tagihan tambahan \"{$title}\" sebesar " . format_rupiah($amountPerMember) . "/orang ({$createdCount} anggota)."
+                "{$actor['displayName']} created split bill \"{$title}\" (" . format_rupiah($baseShare) . "/resident × {$createdCount})."
             );
         }
 
@@ -198,7 +259,8 @@ function create_period_additional_charges(string $kostId, array $user, array $in
             'period' => $period,
             'title' => $title,
             'createdCount' => $createdCount,
-            'amountPerMember' => $amountPerMember,
+            'amountPerMember' => $baseShare,
+            'totalBilled' => $splitMode === 'SPLIT_TOTAL' ? $totalAmount : ($baseShare * $createdCount),
         ];
     });
 }
@@ -209,24 +271,29 @@ function create_period_additional_charges(string $kostId, array $user, array $in
 function record_contribution_payment(string $kostId, array $user, array $input): array
 {
     $actor = require_kost_member($kostId, $user);
+    $kost = get_kost_by_id($kostId);
     $memberId = trim((string) ($input['memberId'] ?? $actor['id']));
     $amount = (int) ($input['amount'] ?? 0);
-    $period = trim((string) ($input['period'] ?? jakarta_current_period()));
+    $period = trim((string) ($input['period'] ?? jakarta_current_cycle((int) ($kost['cycleStartDay'] ?? 1))));
     $targetChargeId = trim((string) ($input['chargeId'] ?? ''));
     $confirmImmediately = array_key_exists('confirmImmediately', $input) ? (bool) $input['confirmImmediately'] : true;
+    if (($kost['accessMode'] ?? 'EQUAL_ACCESS') === 'TREASURER_MANAGED' && !in_array($actor['role'], ['HOST', 'CO_HOST'], true)) {
+        $confirmImmediately = false;
+    }
+    $pocketId = trim((string) ($input['pocketId'] ?? ''));
     $paidDate = trim((string) ($input['paidDate'] ?? jakarta_today()));
     $note = trim((string) ($input['note'] ?? ''));
     $idempotencyKey = trim((string) ($input['idempotencyKey'] ?? make_id('pay_')));
 
     if ($amount <= 0) {
-        throw new ApiError('INVALID_AMOUNT', 'Nominal pembayaran harus bilangan bulat positif.', 400);
+        throw new ApiError('INVALID_AMOUNT', 'Payment amount must be a positive integer.', 400);
     }
     if (!is_valid_date_ymd($paidDate)) {
         $paidDate = jakarta_today();
     }
 
     return db_transaction_immediate(function (PDO $pdo) use (
-        $kostId, $actor, $memberId, $amount, $period, $targetChargeId, $confirmImmediately, $paidDate, $note, $idempotencyKey
+        $kostId, $actor, $memberId, $amount, $period, $targetChargeId, $confirmImmediately, $pocketId, $paidDate, $note, $idempotencyKey
     ): array {
         // Idempotency check
         $dupStmt = $pdo->prepare('SELECT * FROM "payments" WHERE "idempotency_key" = ? AND "kost_id" = ? LIMIT 1');
@@ -312,15 +379,17 @@ function record_contribution_payment(string $kostId, array $user, array $input):
             ? "Iuran {$targetMember['display_name']}: {$note}"
             : "Pembayaran iuran {$targetMember['display_name']}";
 
+        $resolvedPocketId = resolve_pocket_id_for_tx($pdo, $kostId, $pocketId);
         $pdo->prepare(
             'INSERT INTO "cash_movements" (
-                "id", "kost_id", "direction", "category", "amount", "status",
+                "id", "kost_id", "pocket_id", "direction", "category", "amount", "status",
                 "occurred_at", "occurred_date", "description", "actor_member_id",
                 "payment_id", "idempotency_key", "created_at"
-            ) VALUES (?, ?, \'IN\', \'CONTRIBUTION_PAYMENT\', ?, \'CONFIRMED\', ?, ?, ?, ?, ?, ?, ?)'
+            ) VALUES (?, ?, ?, \'IN\', \'CONTRIBUTION_PAYMENT\', ?, \'CONFIRMED\', ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
             make_id('cmv_'),
             $kostId,
+            $resolvedPocketId,
             $amount,
             $now,
             $paidDate,
@@ -440,6 +509,10 @@ function allocate_payment_to_charges_in_tx(
 function confirm_pending_payment(string $kostId, array $user, string $paymentId): array
 {
     $actor = require_kost_member($kostId, $user);
+    $kost = get_kost_by_id($kostId);
+    if (($kost['accessMode'] ?? 'EQUAL_ACCESS') === 'TREASURER_MANAGED' && !in_array($actor['role'], ['HOST', 'CO_HOST'], true)) {
+        throw new ApiError('FORBIDDEN_ROLE', 'Only HOST or CO_HOST can confirm pending payments in Treasurer-Managed mode.', 403);
+    }
 
     return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $paymentId): array {
         $stmt = $pdo->prepare('SELECT * FROM "payments" WHERE "id" = ? AND "kost_id" = ? LIMIT 1');
@@ -516,31 +589,36 @@ function confirm_pending_payment(string $kostId, array $user, string $paymentId)
 function record_expense(string $kostId, array $user, array $input): array
 {
     $actor = require_kost_member($kostId, $user);
+    $kost = get_kost_by_id($kostId);
     $categoryId = trim((string) ($input['categoryId'] ?? ''));
     $title = trim((string) ($input['title'] ?? ''));
     $amount = (int) ($input['amount'] ?? 0);
     $fundingSource = strtoupper(trim((string) ($input['fundingSource'] ?? 'DIRECT_CASH')));
     $advancedByMemberId = trim((string) ($input['advancedByMemberId'] ?? $actor['id']));
+    $pocketId = trim((string) ($input['pocketId'] ?? ''));
     $expenseDate = trim((string) ($input['expenseDate'] ?? jakarta_today()));
     $confirmImmediately = array_key_exists('confirmImmediately', $input) ? (bool) $input['confirmImmediately'] : true;
+    if ($fundingSource === 'DIRECT_CASH' && ($kost['accessMode'] ?? 'EQUAL_ACCESS') === 'TREASURER_MANAGED' && !in_array($actor['role'], ['HOST', 'CO_HOST'], true)) {
+        $confirmImmediately = false;
+    }
     $note = trim((string) ($input['note'] ?? ''));
     $idempotencyKey = trim((string) ($input['idempotencyKey'] ?? make_id('exp_')));
 
     if (mb_strlen($title) < 2 || mb_strlen($title) > 120) {
-        throw new ApiError('INVALID_TITLE', 'Nama/judul belanja harus 2-120 karakter.', 400);
+        throw new ApiError('INVALID_TITLE', 'Expense title must be 2–120 characters.', 400);
     }
     if ($amount <= 0) {
-        throw new ApiError('INVALID_AMOUNT', 'Nominal pengeluaran harus bilangan bulat positif.', 400);
+        throw new ApiError('INVALID_AMOUNT', 'Expense amount must be a positive integer.', 400);
     }
     if (!in_array($fundingSource, ['DIRECT_CASH', 'MEMBER_ADVANCE'], true)) {
-        throw new ApiError('INVALID_FUNDING_SOURCE', 'Sumber dana harus DIRECT_CASH atau MEMBER_ADVANCE.', 400);
+        throw new ApiError('INVALID_FUNDING_SOURCE', 'Funding source must be DIRECT_CASH or MEMBER_ADVANCE.', 400);
     }
     if (!is_valid_date_ymd($expenseDate)) {
         $expenseDate = jakarta_today();
     }
 
     return db_transaction_immediate(function (PDO $pdo) use (
-        $kostId, $actor, $categoryId, $title, $amount, $fundingSource, $advancedByMemberId, $expenseDate, $confirmImmediately, $note, $idempotencyKey
+        $kostId, $actor, $categoryId, $title, $amount, $fundingSource, $advancedByMemberId, $pocketId, $expenseDate, $confirmImmediately, $note, $idempotencyKey
     ): array {
         $dupStmt = $pdo->prepare('SELECT * FROM "expenses" WHERE "idempotency_key" = ? AND "kost_id" = ? LIMIT 1');
         $dupStmt->execute([$idempotencyKey, $kostId]);
@@ -603,15 +681,17 @@ function record_expense(string $kostId, array $user, array $input): array
             ]);
 
             if ($confirmImmediately) {
+                $resolvedPocketId = resolve_pocket_id_for_tx($pdo, $kostId, $pocketId);
                 $pdo->prepare(
                     'INSERT INTO "cash_movements" (
-                        "id", "kost_id", "direction", "category", "amount", "status",
+                        "id", "kost_id", "pocket_id", "direction", "category", "amount", "status",
                         "occurred_at", "occurred_date", "description", "actor_member_id",
                         "expense_id", "idempotency_key", "created_at"
-                    ) VALUES (?, ?, \'OUT\', \'DIRECT_EXPENSE\', ?, \'CONFIRMED\', ?, ?, ?, ?, ?, ?, ?)'
+                    ) VALUES (?, ?, ?, \'OUT\', \'DIRECT_EXPENSE\', ?, \'CONFIRMED\', ?, ?, ?, ?, ?, ?, ?)'
                 )->execute([
                     make_id('cmv_'),
                     $kostId,
+                    $resolvedPocketId,
                     $amount,
                     $now,
                     $expenseDate,
@@ -713,6 +793,10 @@ function record_expense(string $kostId, array $user, array $input): array
 function confirm_pending_expense(string $kostId, array $user, string $expenseId): array
 {
     $actor = require_kost_member($kostId, $user);
+    $kost = get_kost_by_id($kostId);
+    if (($kost['accessMode'] ?? 'EQUAL_ACCESS') === 'TREASURER_MANAGED' && !in_array($actor['role'], ['HOST', 'CO_HOST'], true)) {
+        throw new ApiError('FORBIDDEN_ROLE', 'Only HOST or CO_HOST can confirm pending expenses in Treasurer-Managed mode.', 403);
+    }
 
     return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $expenseId): array {
         $stmt = $pdo->prepare(
@@ -872,20 +956,25 @@ function void_expense(string $kostId, array $user, string $expenseId, string $re
 function settle_reimbursement(string $kostId, array $user, string $reimbursementId, array $input): array
 {
     $actor = require_kost_member($kostId, $user);
+    $kost = get_kost_by_id($kostId);
+    if (($kost['accessMode'] ?? 'EQUAL_ACCESS') === 'TREASURER_MANAGED' && !in_array($actor['role'], ['HOST', 'CO_HOST'], true)) {
+        throw new ApiError('FORBIDDEN_ROLE', 'Only HOST or CO_HOST can disburse reimbursements in Treasurer-Managed mode.', 403);
+    }
     $amount = (int) ($input['amount'] ?? 0);
+    $pocketId = trim((string) ($input['pocketId'] ?? ''));
     $paidDate = trim((string) ($input['paidDate'] ?? jakarta_today()));
     $note = trim((string) ($input['note'] ?? ''));
     $idempotencyKey = trim((string) ($input['idempotencyKey'] ?? make_id('rpy_')));
 
     if ($amount <= 0) {
-        throw new ApiError('INVALID_AMOUNT', 'Nominal pencairan harus bilangan bulat positif.', 400);
+        throw new ApiError('INVALID_AMOUNT', 'Disbursement amount must be a positive integer.', 400);
     }
     if (!is_valid_date_ymd($paidDate)) {
         $paidDate = jakarta_today();
     }
 
     return db_transaction_immediate(function (PDO $pdo) use (
-        $kostId, $actor, $reimbursementId, $amount, $paidDate, $note, $idempotencyKey
+        $kostId, $actor, $reimbursementId, $amount, $pocketId, $paidDate, $note, $idempotencyKey
     ): array {
         $dupStmt = $pdo->prepare('SELECT * FROM "reimbursement_payouts" WHERE "idempotency_key" = ? AND "kost_id" = ? LIMIT 1');
         $dupStmt->execute([$idempotencyKey, $kostId]);
@@ -973,15 +1062,17 @@ function settle_reimbursement(string $kostId, array $user, string $reimbursement
             ? "Pencairan reimburse {$reimb['beneficiary_name']}: {$reimb['expense_title']} ({$note})"
             : "Pencairan reimburse {$reimb['beneficiary_name']}: {$reimb['expense_title']}";
 
+        $resolvedPocketId = resolve_pocket_id_for_tx($pdo, $kostId, $pocketId);
         $pdo->prepare(
             'INSERT INTO "cash_movements" (
-                "id", "kost_id", "direction", "category", "amount", "status",
+                "id", "kost_id", "pocket_id", "direction", "category", "amount", "status",
                 "occurred_at", "occurred_date", "description", "actor_member_id",
                 "reimbursement_payout_id", "idempotency_key", "created_at"
-            ) VALUES (?, ?, \'OUT\', \'REIMBURSEMENT_PAYOUT\', ?, \'CONFIRMED\', ?, ?, ?, ?, ?, ?, ?)'
+            ) VALUES (?, ?, ?, \'OUT\', \'REIMBURSEMENT_PAYOUT\', ?, \'CONFIRMED\', ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
             make_id('cmv_'),
             $kostId,
+            $resolvedPocketId,
             $amount,
             $now,
             $paidDate,
@@ -1014,15 +1105,25 @@ function settle_reimbursement(string $kostId, array $user, string $reimbursement
     });
 }
 
-function create_expense_category(string $kostId, array $user, string $name): array
+function normalize_category_color(string $raw): string
+{
+    $c = strtolower(trim($raw));
+    if (preg_match('/^#[0-9a-f]{6}$/', $c) === 1) {
+        return $c;
+    }
+    return '#745bc7';
+}
+
+function create_expense_category(string $kostId, array $user, string $name, string $color = '#745bc7'): array
 {
     $actor = require_kost_manager($kostId, $user);
     $cleanName = trim($name);
+    $cleanColor = normalize_category_color($color);
     if (mb_strlen($cleanName) < 2 || mb_strlen($cleanName) > 40) {
-        throw new ApiError('INVALID_CATEGORY_NAME', 'Nama kategori harus 2-40 karakter.', 400);
+        throw new ApiError('INVALID_CATEGORY_NAME', 'Category name must be 2–40 characters.', 400);
     }
 
-    return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $cleanName): array {
+    return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $cleanName, $cleanColor): array {
         $slug = slugify($cleanName);
         $chk = $pdo->prepare('SELECT * FROM "expense_categories" WHERE "kost_id" = ? AND "slug" = ? LIMIT 1');
         $chk->execute([$kostId, $slug]);
@@ -1031,14 +1132,15 @@ function create_expense_category(string $kostId, array $user, string $name): arr
 
         if ($existing) {
             if (((int) $existing['is_active']) === 1) {
-                throw new ApiError('CATEGORY_EXISTS', "Kategori \"{$cleanName}\" sudah tersedia.", 409);
+                throw new ApiError('CATEGORY_EXISTS', "Category \"{$cleanName}\" already exists.", 409);
             }
-            $pdo->prepare('UPDATE "expense_categories" SET "name" = ?, "is_active" = 1, "updated_at" = ? WHERE "id" = ?')
-                ->execute([$cleanName, $now, $existing['id']]);
+            $pdo->prepare('UPDATE "expense_categories" SET "name" = ?, "color" = ?, "is_active" = 1, "updated_at" = ? WHERE "id" = ?')
+                ->execute([$cleanName, $cleanColor, $now, $existing['id']]);
             return [
                 'id' => (string) $existing['id'],
                 'slug' => $slug,
                 'name' => $cleanName,
+                'color' => $cleanColor,
                 'isActive' => true,
             ];
         }
@@ -1049,9 +1151,9 @@ function create_expense_category(string $kostId, array $user, string $name): arr
 
         $catId = make_id('cat_');
         $pdo->prepare(
-            'INSERT INTO "expense_categories" ("id", "kost_id", "slug", "name", "is_active", "sort_order", "created_at", "updated_at")
-             VALUES (?, ?, ?, ?, 1, ?, ?, ?)'
-        )->execute([$catId, $kostId, $slug, $cleanName, $nextSort, $now, $now]);
+            'INSERT INTO "expense_categories" ("id", "kost_id", "slug", "name", "color", "is_active", "sort_order", "created_at", "updated_at")
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)'
+        )->execute([$catId, $kostId, $slug, $cleanName, $cleanColor, $nextSort, $now, $now]);
 
         write_audit_log(
             $pdo,
@@ -1060,40 +1162,110 @@ function create_expense_category(string $kostId, array $user, string $name): arr
             'CREATE_CATEGORY',
             'ExpenseCategory',
             $catId,
-            "{$actor['displayName']} menambahkan kategori pengeluaran baru \"{$cleanName}\"."
+            "{$actor['displayName']} added expense category \"{$cleanName}\"."
         );
 
-        return ['id' => $catId, 'slug' => $slug, 'name' => $cleanName, 'isActive' => true];
+        return ['id' => $catId, 'slug' => $slug, 'name' => $cleanName, 'color' => $cleanColor, 'isActive' => true];
     });
 }
 
-function toggle_expense_category(string $kostId, array $user, string $categoryId, bool $isActive): array
+function update_expense_category(string $kostId, array $user, string $categoryId, array $input): array
 {
     $actor = require_kost_manager($kostId, $user);
 
-    return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $categoryId, $isActive): array {
+    return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $categoryId, $input): array {
         $stmt = $pdo->prepare('SELECT * FROM "expense_categories" WHERE "id" = ? AND "kost_id" = ? LIMIT 1');
         $stmt->execute([$categoryId, $kostId]);
         $cat = $stmt->fetch();
         if (!$cat) {
-            throw new ApiError('CATEGORY_NOT_FOUND', 'Kategori tidak ditemukan.', 404);
+            throw new ApiError('CATEGORY_NOT_FOUND', 'Category not found.', 404);
+        }
+
+        $name = array_key_exists('name', $input) ? trim((string) $input['name']) : (string) $cat['name'];
+        $color = array_key_exists('color', $input) ? normalize_category_color((string) $input['color']) : normalize_category_color((string) ($cat['color'] ?? '#745bc7'));
+        $isActive = array_key_exists('isActive', $input) ? (bool) $input['isActive'] : (((int) $cat['is_active']) === 1);
+
+        if (mb_strlen($name) < 2 || mb_strlen($name) > 40) {
+            throw new ApiError('INVALID_CATEGORY_NAME', 'Category name must be 2–40 characters.', 400);
         }
 
         $now = now_iso();
-        $pdo->prepare('UPDATE "expense_categories" SET "is_active" = ?, "updated_at" = ? WHERE "id" = ?')
-            ->execute([$isActive ? 1 : 0, $now, $categoryId]);
+        $pdo->prepare('UPDATE "expense_categories" SET "name" = ?, "color" = ?, "is_active" = ?, "updated_at" = ? WHERE "id" = ?')
+            ->execute([$name, $color, $isActive ? 1 : 0, $now, $categoryId]);
 
         write_audit_log(
             $pdo,
             $kostId,
             $actor,
-            $isActive ? 'ENABLE_CATEGORY' : 'DISABLE_CATEGORY',
+            'UPDATE_CATEGORY',
             'ExpenseCategory',
             $categoryId,
-            "{$actor['displayName']} " . ($isActive ? 'mengaktifkan' : 'menonaktifkan') . " kategori \"{$cat['name']}\" (histori tetap terjaga)."
+            "{$actor['displayName']} updated category \"{$name}\" (active=" . ($isActive ? 'yes' : 'no') . ")."
         );
 
-        return ['id' => $categoryId, 'name' => (string) $cat['name'], 'isActive' => $isActive];
+        return [
+            'id' => $categoryId,
+            'slug' => (string) $cat['slug'],
+            'name' => $name,
+            'color' => $color,
+            'isActive' => $isActive,
+        ];
+    });
+}
+
+function toggle_expense_category(string $kostId, array $user, string $categoryId, bool $isActive): array
+{
+    return update_expense_category($kostId, $user, $categoryId, ['isActive' => $isActive]);
+}
+
+function delete_expense_category(string $kostId, array $user, string $categoryId): array
+{
+    $actor = require_kost_manager($kostId, $user);
+
+    return db_transaction_immediate(function (PDO $pdo) use ($kostId, $actor, $categoryId): array {
+        $stmt = $pdo->prepare('SELECT * FROM "expense_categories" WHERE "id" = ? AND "kost_id" = ? LIMIT 1');
+        $stmt->execute([$categoryId, $kostId]);
+        $cat = $stmt->fetch();
+        if (!$cat) {
+            throw new ApiError('CATEGORY_NOT_FOUND', 'Category not found.', 404);
+        }
+
+        $expCnt = $pdo->prepare('SELECT COUNT(*) FROM "expenses" WHERE "kost_id" = ? AND "category_id" = ?');
+        $expCnt->execute([$kostId, $categoryId]);
+        $usedExp = (int) $expCnt->fetchColumn();
+
+        $bdgCnt = $pdo->prepare('SELECT COUNT(*) FROM "monthly_budget_allocations" WHERE "kost_id" = ? AND "category_id" = ?');
+        $bdgCnt->execute([$kostId, $categoryId]);
+        $usedBdg = (int) $bdgCnt->fetchColumn();
+
+        $now = now_iso();
+        if ($usedExp > 0 || $usedBdg > 0) {
+            $pdo->prepare('UPDATE "expense_categories" SET "is_active" = 0, "updated_at" = ? WHERE "id" = ?')
+                ->execute([$now, $categoryId]);
+            write_audit_log(
+                $pdo,
+                $kostId,
+                $actor,
+                'DISABLE_CATEGORY',
+                'ExpenseCategory',
+                $categoryId,
+                "{$actor['displayName']} archived category \"{$cat['name']}\" (history preserved)."
+            );
+            return ['id' => $categoryId, 'deleted' => false, 'softDisabled' => true];
+        }
+
+        $pdo->prepare('DELETE FROM "expense_categories" WHERE "id" = ? AND "kost_id" = ?')
+            ->execute([$categoryId, $kostId]);
+        write_audit_log(
+            $pdo,
+            $kostId,
+            $actor,
+            'DELETE_CATEGORY',
+            'ExpenseCategory',
+            $categoryId,
+            "{$actor['displayName']} deleted unused category \"{$cat['name']}\"."
+        );
+        return ['id' => $categoryId, 'deleted' => true, 'softDisabled' => false];
     });
 }
 
@@ -1180,9 +1352,12 @@ function upsert_monthly_budget(string $kostId, array $user, array $input): array
 function get_budget_overview(string $kostId, string $period): array
 {
     $pdo = db();
+    $kost = get_kost_by_id($kostId);
+    $cycleStartDay = (int) ($kost['cycleStartDay'] ?? 1);
     if (!is_valid_period($period)) {
-        $period = jakarta_current_period();
+        $period = jakarta_current_cycle($cycleStartDay);
     }
+    $bounds = period_date_bounds($period, $cycleStartDay);
 
     $bStmt = $pdo->prepare('SELECT * FROM "monthly_budgets" WHERE "kost_id" = ? AND "period" = ? LIMIT 1');
     $bStmt->execute([$kostId, $period]);
@@ -1201,10 +1376,10 @@ function get_budget_overview(string $kostId, string $period): array
     $rStmt = $pdo->prepare(
         'SELECT "category_id", COALESCE(SUM("amount"), 0) AS "realized", COUNT(*) AS "tx_count"
          FROM "expenses"
-         WHERE "kost_id" = ? AND "status" = \'CONFIRMED\' AND substr("expense_date", 1, 7) = ?
+         WHERE "kost_id" = ? AND "status" = \'CONFIRMED\' AND "expense_date" >= ? AND "expense_date" < ?
          GROUP BY "category_id"'
     );
-    $rStmt->execute([$kostId, $period]);
+    $rStmt->execute([$kostId, $bounds['start'], $bounds['end']]);
     $realizedMap = [];
     $txCountMap = [];
     foreach ($rStmt->fetchAll() as $row) {
@@ -1224,7 +1399,6 @@ function get_budget_overview(string $kostId, string $period): array
         $realizedAmt = $realizedMap[$cid] ?? 0;
         $isActive = ((int) $c['is_active']) === 1;
 
-        // Show active categories + inactive ones that have historical budget or spending in this period
         if (!$isActive && $budgetAmt === 0 && $realizedAmt === 0) {
             continue;
         }
@@ -1246,6 +1420,7 @@ function get_budget_overview(string $kostId, string $period): array
             'categoryId' => $cid,
             'slug' => (string) $c['slug'],
             'name' => (string) $c['name'],
+            'color' => normalize_category_color((string) ($c['color'] ?? '#745bc7')),
             'isActive' => $isActive,
             'budgetAmount' => $budgetAmt,
             'realizedAmount' => $realizedAmt,
@@ -1263,7 +1438,7 @@ function get_budget_overview(string $kostId, string $period): array
 
     return [
         'period' => $period,
-        'periodLabel' => format_period_label($period, 'id'),
+        'periodLabel' => format_period_label($period, 'en', $cycleStartDay),
         'totalBudget' => $totalTarget,
         'totalRealized' => $totalRealized,
         'totalRemaining' => $totalTarget - $totalRealized,
@@ -1315,11 +1490,12 @@ function compute_member_streaks(PDO $pdo, string $kostId, string $currentPeriod)
 function get_financial_report(string $kostId, string $period): array
 {
     $pdo = db();
-    if (!is_valid_period($period)) {
-        $period = jakarta_current_period();
-    }
-    $bounds = period_date_bounds($period);
     $kost = get_kost_by_id($kostId);
+    $cycleStartDay = (int) ($kost['cycleStartDay'] ?? 1);
+    if (!is_valid_period($period)) {
+        $period = jakarta_current_cycle($cycleStartDay);
+    }
+    $bounds = period_date_bounds($period, $cycleStartDay);
 
     // 1. Opening balance = sum of all confirmed movements strictly before period start date
     $openStmt = $pdo->prepare(
@@ -1332,9 +1508,10 @@ function get_financial_report(string $kostId, string $period): array
 
     // 2. Period cash movements
     $movStmt = $pdo->prepare(
-        'SELECT cm.*, m."display_name" AS "actor_name"
+        'SELECT cm.*, m."display_name" AS "actor_name", p."name" AS "pocket_name"
          FROM "cash_movements" cm
          LEFT JOIN "kost_members" m ON m."id" = cm."actor_member_id"
+         LEFT JOIN "kost_pockets" p ON p."id" = cm."pocket_id"
          WHERE cm."kost_id" = ? AND cm."status" = \'CONFIRMED\'
            AND cm."occurred_date" >= ? AND cm."occurred_date" < ?
          ORDER BY cm."occurred_date" ASC, cm."occurred_at" ASC, cm."id" ASC'
@@ -1383,7 +1560,11 @@ function get_financial_report(string $kostId, string $period): array
             'direction' => $dir,
             'category' => $cat,
             'description' => (string) $mv['description'],
-            'actorName' => (string) ($mv['actor_name'] ?? 'Sistem'),
+            'actorName' => (string) ($mv['actor_name'] ?? 'System'),
+            'pocketId' => $mv['pocket_id'] ? (string) $mv['pocket_id'] : null,
+            'pocketName' => $mv['pocket_name'] ? (string) $mv['pocket_name'] : null,
+            'expenseId' => $mv['expense_id'] ? (string) $mv['expense_id'] : null,
+            'paymentId' => $mv['payment_id'] ? (string) $mv['payment_id'] : null,
             'amount' => $amt,
             'runningBalance' => $running,
         ];
@@ -1395,13 +1576,13 @@ function get_financial_report(string $kostId, string $period): array
 
     // 3. Operating expenses (anti double-counting: DIRECT_CASH + MEMBER_ADVANCE confirmed in this period)
     $expStmt = $pdo->prepare(
-        'SELECT e.*, c."name" AS "category_name", c."slug" AS "category_slug"
+        'SELECT e.*, c."name" AS "category_name", c."slug" AS "category_slug", c."color" AS "category_color"
          FROM "expenses" e
          INNER JOIN "expense_categories" c ON c."id" = e."category_id"
-         WHERE e."kost_id" = ? AND substr(e."expense_date", 1, 7) = ?
+         WHERE e."kost_id" = ? AND e."expense_date" >= ? AND e."expense_date" < ?
          ORDER BY e."expense_date" DESC, e."created_at" DESC'
     );
-    $expStmt->execute([$kostId, $period]);
+    $expStmt->execute([$kostId, $bounds['start'], $bounds['end']]);
     $directOp = 0;
     $advanceOp = 0;
     $pendingOp = 0;
@@ -1426,6 +1607,7 @@ function get_financial_report(string $kostId, string $period): array
             $catBreakdown[$cid] = [
                 'categoryId' => $cid,
                 'categoryName' => (string) $e['category_name'],
+                'color' => normalize_category_color((string) ($e['category_color'] ?? '#745bc7')),
                 'amount' => 0,
                 'txCount' => 0,
             ];
@@ -1702,18 +1884,45 @@ function build_report_csv(string $kostId, string $period, string $type = 'cash-l
     ];
 }
 
+function get_kost_cashflow_series(string $kostId, string $endPeriod, int $months = 6): array
+{
+    $kost = get_kost_by_id($kostId);
+    $cycleStartDay = (int) ($kost['cycleStartDay'] ?? 1);
+    if (!is_valid_period($endPeriod)) {
+        $endPeriod = jakarta_current_cycle($cycleStartDay);
+    }
+    $months = max(1, min(12, $months));
+    $series = [];
+    for ($i = $months - 1; $i >= 0; $i--) {
+        $p = shift_period($endPeriod, -$i);
+        $rep = get_financial_report($kostId, $p);
+        $series[] = [
+            'period' => $p,
+            'label' => format_period_label($p, 'en', $cycleStartDay),
+            'duesInflow' => $rep['cashFlow']['contributionInflow'],
+            'totalInflow' => $rep['cashFlow']['totalCashInflow'],
+            'operatingExpense' => $rep['operatingExpenses']['total'],
+            'cashOutflow' => $rep['cashFlow']['totalCashOutflow'],
+            'closingBalance' => $rep['cashFlow']['closingBalance'],
+        ];
+    }
+    return $series;
+}
+
 function get_kost_workspace_snapshot(string $kostId, array $user, string $period): array
 {
     $actor = require_kost_member($kostId, $user);
-    if (!is_valid_period($period)) {
-        $period = jakarta_current_period();
-    }
-
     $pdo = db();
     $kost = get_kost_by_id($kostId);
     if (!$kost) {
-        throw new ApiError('KOST_NOT_FOUND', 'Ruang kost tidak ditemukan.', 404);
+        throw new ApiError('KOST_NOT_FOUND', 'Kost room not found.', 404);
     }
+
+    $cycleStartDay = (int) ($kost['cycleStartDay'] ?? 1);
+    if (!is_valid_period($period)) {
+        $period = jakarta_current_cycle($cycleStartDay);
+    }
+    $bounds = period_date_bounds($period, $cycleStartDay);
 
     // Ensure regular charges exist for current period if no charges exist yet for active members
     $activeMembersStmt = $pdo->prepare(
@@ -1737,8 +1946,8 @@ function get_kost_workspace_snapshot(string $kostId, array $user, string $period
     $allMembersStmt->execute([$kostId]);
     $allMembers = array_map('format_member_row', $allMembersStmt->fetchAll());
 
-    // Ensure current period has regular charges for active members when viewing current period
-    if ($period === jakarta_current_period()) {
+    // Ensure current period has regular charges for active members when viewing current cycle
+    if ($period === jakarta_current_cycle($cycleStartDay)) {
         foreach ($activeMembers as $am) {
             ensure_member_current_period_charge($pdo, $kostId, $am['id'], $period);
         }
@@ -1747,6 +1956,34 @@ function get_kost_workspace_snapshot(string $kostId, array $user, string $period
     $report = get_financial_report($kostId, $period);
     $budget = get_budget_overview($kostId, $period);
     $streaks = compute_member_streaks($pdo, $kostId, $period);
+    $pockets = get_kost_pockets_with_balances($pdo, $kostId);
+    $series = get_kost_cashflow_series($kostId, $period, 6);
+
+    // Transfers in period
+    $trStmt = $pdo->prepare(
+        'SELECT t.*, pf."name" AS "from_name", pt."name" AS "to_name", m."display_name" AS "actor_name"
+         FROM "pocket_transfers" t
+         INNER JOIN "kost_pockets" pf ON pf."id" = t."from_pocket_id"
+         INNER JOIN "kost_pockets" pt ON pt."id" = t."to_pocket_id"
+         LEFT JOIN "kost_members" m ON m."id" = t."actor_member_id"
+         WHERE t."kost_id" = ? AND t."occurred_date" >= ? AND t."occurred_date" < ?
+         ORDER BY t."occurred_date" DESC, t."created_at" DESC'
+    );
+    $trStmt->execute([$kostId, $bounds['start'], $bounds['end']]);
+    $transfers = [];
+    foreach ($trStmt->fetchAll() as $tr) {
+        $transfers[] = [
+            'id' => (string) $tr['id'],
+            'fromPocketId' => (string) $tr['from_pocket_id'],
+            'fromPocketName' => (string) $tr['from_name'],
+            'toPocketId' => (string) $tr['to_pocket_id'],
+            'toPocketName' => (string) $tr['to_name'],
+            'amount' => (int) $tr['amount'],
+            'date' => (string) $tr['occurred_date'],
+            'note' => (string) ($tr['note'] ?? ''),
+            'actorName' => (string) ($tr['actor_name'] ?? 'System'),
+        ];
+    }
 
     // Charges in this period (detailed per charge so 1-tap Pay Sisa works smoothly)
     $chgStmt = $pdo->prepare(
@@ -1786,10 +2023,20 @@ function get_kost_workspace_snapshot(string $kostId, array $user, string $period
         $memberPaidStatus[$mid]['paid'] += $alloc;
     }
 
-    // Attach streak & current period status to active members
+    // Attach streak, effective monthly dues & current period status to active members
     $paidMembersCount = 0;
+    $configuredMonthlyTarget = 0;
+    $hasCustomMemberDues = false;
     foreach ($activeMembers as &$am) {
         $mid = $am['id'];
+        $resolved = resolve_member_regular_dues_amount($pdo, $kostId, $mid, $period);
+        $am['effectiveMonthlyDues'] = $resolved['amount'];
+        $am['isCustomDues'] = $resolved['isCustom'];
+        if ($resolved['isCustom']) {
+            $hasCustomMemberDues = true;
+        }
+        $configuredMonthlyTarget += $resolved['amount'];
+
         $am['streak'] = $streaks[$mid] ?? 0;
         $st = $memberPaidStatus[$mid] ?? ['total' => 0, 'paid' => 0];
         $am['periodBilled'] = $st['total'];
@@ -1810,11 +2057,11 @@ function get_kost_workspace_snapshot(string $kostId, array $user, string $period
          FROM "payments" p
          INNER JOIN "kost_members" m ON m."id" = p."member_id"
          LEFT JOIN "kost_members" r ON r."id" = p."recorded_by_member_id"
-         WHERE p."kost_id" = ? AND substr(p."paid_date", 1, 7) = ?
+         WHERE p."kost_id" = ? AND p."paid_date" >= ? AND p."paid_date" < ?
          ORDER BY p."paid_date" DESC, p."created_at" DESC
          LIMIT 50'
     );
-    $payStmt->execute([$kostId, $period]);
+    $payStmt->execute([$kostId, $bounds['start'], $bounds['end']]);
     $payments = [];
     foreach ($payStmt->fetchAll() as $p) {
         $payments[] = [
@@ -1838,13 +2085,14 @@ function get_kost_workspace_snapshot(string $kostId, array $user, string $period
             'id' => (string) $c['id'],
             'slug' => (string) $c['slug'],
             'name' => (string) $c['name'],
+            'color' => normalize_category_color((string) ($c['color'] ?? '#745bc7')),
             'isActive' => ((int) $c['is_active']) === 1,
         ];
     }
 
     // Expenses in period
     $expStmt = $pdo->prepare(
-        'SELECT e.*, c."name" AS "category_name",
+        'SELECT e.*, c."name" AS "category_name", c."color" AS "category_color",
                 rec."display_name" AS "recorder_name",
                 adv."display_name" AS "advancer_name",
                 r."id" AS "reimb_id", r."status" AS "reimb_status", r."settled_amount" AS "reimb_settled"
@@ -1853,17 +2101,18 @@ function get_kost_workspace_snapshot(string $kostId, array $user, string $period
          LEFT JOIN "kost_members" rec ON rec."id" = e."recorded_by_member_id"
          LEFT JOIN "kost_members" adv ON adv."id" = e."advanced_by_member_id"
          LEFT JOIN "reimbursements" r ON r."expense_id" = e."id"
-         WHERE e."kost_id" = ? AND substr(e."expense_date", 1, 7) = ?
+         WHERE e."kost_id" = ? AND e."expense_date" >= ? AND e."expense_date" < ?
          ORDER BY e."expense_date" DESC, e."created_at" DESC
          LIMIT 100'
     );
-    $expStmt->execute([$kostId, $period]);
+    $expStmt->execute([$kostId, $bounds['start'], $bounds['end']]);
     $expenses = [];
     foreach ($expStmt->fetchAll() as $e) {
         $expenses[] = [
             'id' => (string) $e['id'],
             'categoryId' => (string) $e['category_id'],
             'categoryName' => (string) $e['category_name'],
+            'categoryColor' => normalize_category_color((string) ($e['category_color'] ?? '#745bc7')),
             'title' => (string) $e['title'],
             'amount' => (int) $e['amount'],
             'fundingSource' => (string) $e['funding_source'],
@@ -1952,11 +2201,16 @@ function get_kost_workspace_snapshot(string $kostId, array $user, string $period
 
     return [
         'period' => $period,
-        'periodLabel' => format_period_label($period, 'id'),
+        'periodLabel' => format_period_label($period, 'en', $cycleStartDay),
         'kost' => $kost,
         'actor' => $actor,
+        'pockets' => $pockets,
+        'transfers' => $transfers,
+        'series' => $series,
         'summary' => [
             'actualBalance' => $actualBalance,
+            'configuredMonthlyTarget' => $configuredMonthlyTarget,
+            'hasCustomMemberDues' => $hasCustomMemberDues,
             'duesTarget' => $duesTarget,
             'duesCollected' => $duesCollected,
             'duesRemaining' => max(0, $duesTarget - $duesCollected),

@@ -11,10 +11,7 @@ require_once __DIR__ . '/src/ledger_service.php';
 require_once __DIR__ . '/src/api/auth_api.php';
 require_once __DIR__ . '/src/api/kost_api.php';
 require_once __DIR__ . '/src/api/ledger_api.php';
-require_once __DIR__ . '/src/views/layout.php';
-require_once __DIR__ . '/src/views/auth_page.php';
-require_once __DIR__ . '/src/views/onboarding_page.php';
-require_once __DIR__ . '/src/views/app_page.php';
+require_once __DIR__ . '/src/views/app_shell.php';
 
 shikost_load_env();
 
@@ -32,8 +29,10 @@ if (PHP_SAPI === 'cli-server') {
             'svg' => 'image/svg+xml',
             'png' => 'image/png',
             'jpg', 'jpeg' => 'image/jpeg',
+            'gif' => 'image/gif',
             'webp' => 'image/webp',
             'ico' => 'image/x-icon',
+            'pdf' => 'application/pdf',
             default => 'application/octet-stream',
         };
         header('Content-Type: ' . $mime);
@@ -49,6 +48,7 @@ if ($path === '/api/health' && $method === 'GET') {
         json_response([
             'status' => 'ok',
             'app' => 'shikost-php',
+            'version' => '2.0.0',
             'timestamp' => now_iso(),
         ]);
     } catch (Throwable) {
@@ -97,6 +97,9 @@ if ($path === '/api/kosts/select' && $method === 'POST') {
 if (preg_match('#^/api/kosts/([^/]+)/workspace$#', $path, $m) && $method === 'GET') {
     handle_workspace_get(rawurldecode($m[1]));
 }
+if (preg_match('#^/api/kosts/([^/]+)/series$#', $path, $m) && $method === 'GET') {
+    handle_series_get(rawurldecode($m[1]));
+}
 if (preg_match('#^/api/kosts/([^/]+)/settings$#', $path, $m) && $method === 'PATCH') {
     handle_kost_settings_patch(rawurldecode($m[1]));
 }
@@ -109,6 +112,9 @@ if (preg_match('#^/api/kosts/([^/]+)/members$#', $path, $m) && $method === 'GET'
 if (preg_match('#^/api/kosts/([^/]+)/members/([^/]+)/role$#', $path, $m) && $method === 'PATCH') {
     handle_kost_member_role_patch(rawurldecode($m[1]), rawurldecode($m[2]));
 }
+if (preg_match('#^/api/kosts/([^/]+)/members/([^/]+)/dues$#', $path, $m) && $method === 'PATCH') {
+    handle_kost_member_dues_patch(rawurldecode($m[1]), rawurldecode($m[2]));
+}
 if (preg_match('#^/api/kosts/([^/]+)/members/([^/]+)/deactivate$#', $path, $m) && $method === 'POST') {
     handle_kost_member_deactivate_post(rawurldecode($m[1]), rawurldecode($m[2]));
 }
@@ -117,6 +123,18 @@ if (preg_match('#^/api/kosts/([^/]+)/transfer-host$#', $path, $m) && $method ===
 }
 if (preg_match('#^/api/kosts/([^/]+)/requests/([^/]+)/decide$#', $path, $m) && $method === 'POST') {
     handle_kost_request_decide_post(rawurldecode($m[1]), rawurldecode($m[2]));
+}
+if (preg_match('#^/api/kosts/([^/]+)/pockets$#', $path, $m) && $method === 'POST') {
+    handle_kost_pockets_post(rawurldecode($m[1]));
+}
+if (preg_match('#^/api/kosts/([^/]+)/pockets/([^/]+)$#', $path, $m) && $method === 'PATCH') {
+    handle_kost_pocket_patch(rawurldecode($m[1]), rawurldecode($m[2]));
+}
+if (preg_match('#^/api/kosts/([^/]+)/pockets/([^/]+)$#', $path, $m) && $method === 'DELETE') {
+    handle_kost_pocket_delete(rawurldecode($m[1]), rawurldecode($m[2]));
+}
+if (preg_match('#^/api/kosts/([^/]+)/transfers$#', $path, $m) && $method === 'POST') {
+    handle_kost_transfer_post(rawurldecode($m[1]));
 }
 if (preg_match('#^/api/kosts/([^/]+)/charges/generate$#', $path, $m) && $method === 'POST') {
     handle_charges_generate_post(rawurldecode($m[1]));
@@ -145,6 +163,9 @@ if (preg_match('#^/api/kosts/([^/]+)/categories$#', $path, $m) && $method === 'P
 if (preg_match('#^/api/kosts/([^/]+)/categories/([^/]+)$#', $path, $m) && $method === 'PATCH') {
     handle_category_patch(rawurldecode($m[1]), rawurldecode($m[2]));
 }
+if (preg_match('#^/api/kosts/([^/]+)/categories/([^/]+)$#', $path, $m) && $method === 'DELETE') {
+    handle_category_delete(rawurldecode($m[1]), rawurldecode($m[2]));
+}
 if (preg_match('#^/api/kosts/([^/]+)/reimbursements/([^/]+)/settle$#', $path, $m) && $method === 'POST') {
     handle_reimbursement_settle_post(rawurldecode($m[1]), rawurldecode($m[2]));
 }
@@ -164,70 +185,72 @@ if (preg_match('#^/api/kosts/([^/]+)/audit$#', $path, $m) && $method === 'GET') 
     handle_audit_get(rawurldecode($m[1]));
 }
 
-// 5. HTML Routes
+// 5. Unified SHIKAS-Parity HTML App Shell Routes
 $user = get_shikost_user();
 $joinCode = strtoupper(trim((string) ($_GET['join'] ?? '')));
 $oauthError = trim((string) ($_GET['oauthError'] ?? ''));
+$initialAuthModal = null;
+$initialTab = trim((string) ($_GET['tab'] ?? 'home'));
+if (!in_array($initialTab, ['home', 'cashflow', 'analytics'], true)) {
+    $initialTab = 'home';
+}
+
+if (preg_match('#^/join/([A-Za-z0-9_-]+)$#', $path, $m)) {
+    $joinCode = strtoupper(trim($m[1]));
+    $path = '/';
+}
 
 if ($path === '/login' || $path === '/register') {
-    if ($user && $joinCode === '') {
-        redirect_to('/');
+    if (!$user) {
+        $initialAuthModal = $path === '/register' ? 'register' : 'signin';
     }
-    $mode = $path === '/register' ? 'register' : 'login';
-    render_auth_page($mode, $joinCode, $oauthError);
-    exit;
+    $path = '/';
 }
 
 if ($path === '/kosts' || $path === '/onboarding') {
-    if (!$user) {
-        $q = $joinCode !== '' ? '?join=' . rawurlencode($joinCode) : '';
-        redirect_to('/login' . $q);
-    }
-    $userKosts = get_user_kosts($user['id']);
-    $pendingReqs = get_user_pending_join_requests($user['id']);
-    render_onboarding_page($user, $userKosts, $pendingReqs, $joinCode);
-    exit;
+    $path = '/';
 }
 
 if ($path === '/') {
-    if (!$user) {
-        render_auth_page('login', $joinCode, $oauthError);
-        exit;
-    }
+    $userKosts = $user ? get_user_kosts($user['id']) : [];
+    $pendingReqs = $user ? get_user_pending_join_requests($user['id']) : [];
+    $snapshot = null;
 
-    $userKosts = get_user_kosts($user['id']);
-    $pendingReqs = get_user_pending_join_requests($user['id']);
-
-    // If user clicked an invite link (/?join=SHK-XXXX) or has no kosts yet -> show onboarding / join screen
-    if ($joinCode !== '' || empty($userKosts)) {
-        render_onboarding_page($user, $userKosts, $pendingReqs, $joinCode);
-        exit;
-    }
-
-    // Resolve active kost from ?kost= query, cookie, or first kost
-    $requestedKostId = trim((string) ($_GET['kost'] ?? get_active_kost_cookie()));
-    $activeKost = null;
-    foreach ($userKosts as $k) {
-        if ($k['id'] === $requestedKostId) {
-            $activeKost = $k;
-            break;
+    if ($user && !empty($userKosts)) {
+        $requestedKostId = trim((string) ($_GET['kost'] ?? get_active_kost_cookie()));
+        $activeKost = null;
+        foreach ($userKosts as $k) {
+            if ($k['id'] === $requestedKostId) {
+                $activeKost = $k;
+                break;
+            }
         }
-    }
-    if (!$activeKost) {
-        $activeKost = $userKosts[0];
-    }
-    set_active_kost_cookie($activeKost['id']);
+        if (!$activeKost) {
+            $activeKost = $userKosts[0];
+        }
+        set_active_kost_cookie($activeKost['id']);
 
-    $period = trim((string) ($_GET['period'] ?? jakarta_current_period()));
-    if (!is_valid_period($period)) {
-        $period = jakarta_current_period();
+        $cycleStartDay = (int) ($activeKost['cycleStartDay'] ?? 1);
+        $period = trim((string) ($_GET['period'] ?? jakarta_current_cycle($cycleStartDay)));
+        if (!is_valid_period($period)) {
+            $period = jakarta_current_cycle($cycleStartDay);
+        }
+        $snapshot = get_kost_workspace_snapshot($activeKost['id'], $user, $period);
     }
 
-    $snapshot = get_kost_workspace_snapshot($activeKost['id'], $user, $period);
-    render_app_page($user, $userKosts, $snapshot);
+    render_shikost_shell([
+        'user' => $user,
+        'kosts' => $userKosts,
+        'pendingRequests' => $pendingReqs,
+        'snapshot' => $snapshot,
+        'initialTab' => $initialTab,
+        'initialAuthModal' => $initialAuthModal,
+        'joinCode' => $joinCode,
+        'oauthError' => $oauthError,
+    ]);
     exit;
 }
 
 http_response_code(404);
 header('Content-Type: text/html; charset=utf-8');
-echo '<!doctype html><html lang="id"><body style="font-family:monospace;padding:48px;text-align:center;background:#fdf9ff;color:#745bc7"><h1>404 — SHIKOST (雫)</h1><p><a href="/" style="color:#745bc7">Kembali ke Beranda</a></p></body></html>';
+echo '<!doctype html><html lang="en"><body style="font-family:monospace;padding:48px;text-align:center;background:#fdf9ff;color:#745bc7"><h1>404 — SHIKOST (雫)</h1><p><a href="/" style="color:#745bc7">Back to Home</a></p></body></html>';
